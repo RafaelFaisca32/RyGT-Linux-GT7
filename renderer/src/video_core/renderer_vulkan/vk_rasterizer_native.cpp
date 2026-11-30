@@ -6421,6 +6421,19 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::MirrorBuffer(VAddr add
     return std::nullopt;
 }
 
+// PERF-SGT-265 (SHADGT_COPIED_MIRRORS=0 off): with host imports refused (Wine/Proton, FIX-SGT-254)
+// there is no imported memory to fill a mirror from, so there were no mirrors, and every bind of a
+// read-only range copied it again (about 70% of the recorder in a GT7 race under Proton). Mirrors
+// are then filled from the CPU's view of guest memory: all pages once, then those the game writes.
+bool NativeRenderer::CopiedMirrors() const {
+    static const bool enabled = [] {
+        const char* env = std::getenv("SHADGT_COPIED_MIRRORS");
+        return !(env && env[0] == '0');
+    }();
+    const auto* direct = r.buffer_cache.GetDirectMemory();
+    return enabled && direct && direct->ImportsRefused();
+}
+
 bool NativeRenderer::RefreshMirror(Mirror& mirror) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::RefreshMirror}; // DIAG-SGT-023
     { Native::CpuStackRegistry::Lease lease{Native::CpuStacks()};
@@ -6439,6 +6452,7 @@ bool NativeRenderer::RefreshMirror(Mirror& mirror) {
     std::vector<VAddr> pages;
     pages.swap(mirror.dirty_pages);
     GlobalBarrier();
+    const bool copied = CopiedMirrors(); // PERF-SGT-265
     const vk::Buffer dst{Handle<VkBuffer_T>(mirror.buffer->NativeHandle())};
     std::ranges::sort(pages);
     pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
@@ -6456,15 +6470,18 @@ bool NativeRenderer::RefreshMirror(Mirror& mirror) {
             ++j;
         }
         const VAddr run_end = std::min<VAddr>(pages[j - 1] + 4096, mirror.end);
-        direct->ForEachPart(run_begin, run_end - run_begin,
-                            [&](const VideoCore::Buffer& view, u64 view_offset, u64 offset,
-                                u64 bytes) {
-                                s.cmd.copyBuffer(view.Handle(), dst,
-                                                 vk::BufferCopy{.srcOffset = view_offset,
-                                                                .dstOffset = run_begin -
-                                                                             mirror.begin + offset,
-                                                                .size = bytes});
-                            });
+        if (!copied) {
+            direct->ForEachPart(run_begin, run_end - run_begin,
+                                [&](const VideoCore::Buffer& view, u64 view_offset, u64 offset,
+                                    u64 bytes) {
+                                    s.cmd.copyBuffer(
+                                        view.Handle(), dst,
+                                        vk::BufferCopy{.srcOffset = view_offset,
+                                                       .dstOffset = run_begin - mirror.begin +
+                                                                    offset,
+                                                       .size = bytes});
+                                });
+        }
         {
             Native::CpuStackRegistry::Lease lease{Native::CpuStacks()};
             if (!lease.Allowed(mirror.begin, mirror.end)) {
@@ -6473,6 +6490,23 @@ bool NativeRenderer::RefreshMirror(Mirror& mirror) {
                 return false;
             }
             WatchPages(run_begin, run_end - run_begin);
+        }
+        if (copied) {
+            // PERF-SGT-265: read after the pages are watched, so a write racing with the read
+            // faults and leaves its page dirty for the next use.
+            for (u64 offset = 0, size = run_end - run_begin; offset < size;) {
+                const u64 bytes = NativeRegionUploadStep(size - offset, ChunkSize());
+                const auto [upload, upload_offset, data] = Allocate(bytes, 4);
+                if (!Core::RytyMemory::GuardedCopy(
+                        data, reinterpret_cast<const void*>(run_begin + offset), bytes)) {
+                    r.memory->CopySparseMemory(run_begin + offset, data, bytes);
+                }
+                s.cmd.copyBuffer(upload, dst,
+                                 vk::BufferCopy{.srcOffset = upload_offset,
+                                                .dstOffset = run_begin - mirror.begin + offset,
+                                                .size = bytes});
+                offset += bytes;
+            }
         }
         for (u64 g = (run_begin - mirror.begin) / MirrorGranule;
              g <= (run_end - 1 - mirror.begin) / MirrorGranule && g < mirror.hashes.size();
@@ -6578,6 +6612,8 @@ void NativeRenderer::MakePendingMirrors() {
             const VAddr wide_begin = begin & ~(round - 1);
             const VAddr wide_end = (end + round - 1) & ~(round - 1);
             if ((wide_begin != begin || wide_end != end) && wide_end - wide_begin <= 256_MB &&
+                (!CopiedMirrors() || // PERF-SGT-265: a copy needs mapped memory, not a view
+                 r.memory->IsValidGpuMapping(wide_begin, wide_end - wide_begin)) &&
                 !RegionOver(wide_begin, wide_end - wide_begin) &&
                 !IsDynamic(wide_begin, wide_end, nullptr, nullptr)) {
                 bool allowed;
@@ -6590,7 +6626,8 @@ void NativeRenderer::MakePendingMirrors() {
                     direct->TryForEachPart(wide_begin, wide_end - wide_begin, [] { return false; },
                         [](const VideoCore::Buffer&, u64, u64, u64) {}, &outcome);
                 }
-                if (outcome == VideoCore::DirectMemory::PartOutcome::Covered) {
+                if (outcome == VideoCore::DirectMemory::PartOutcome::Covered ||
+                    (allowed && CopiedMirrors())) {
                     begin = wide_begin;
                     end = wide_end;
                     taken = 0;
@@ -6606,11 +6643,17 @@ void NativeRenderer::MakePendingMirrors() {
         if (end - begin > 256_MB) {
             continue;
         }
+        const bool copy_source = CopiedMirrors(); // PERF-SGT-265
+        if (copy_source && !r.memory->IsValidGpuMapping(begin, end - begin)) {
+            continue;
+        }
         using PartOutcome = VideoCore::DirectMemory::PartOutcome;
-        PartOutcome source_outcome = PartOutcome::Invalid;
+        PartOutcome source_outcome = copy_source ? PartOutcome::Covered : PartOutcome::Invalid;
         const auto probe_start = std::chrono::steady_clock::now();
-        direct->TryForEachPart(begin, end - begin, [] { return false; },
-            [](const VideoCore::Buffer&, u64, u64, u64) {}, &source_outcome);
+        if (!copy_source) {
+            direct->TryForEachPart(begin, end - begin, [] { return false; },
+                [](const VideoCore::Buffer&, u64, u64, u64) {}, &source_outcome);
+        }
         mirror_promotion_budget.Account(std::chrono::steady_clock::now() - probe_start);
         if (source_outcome != PartOutcome::Covered) {
             if (mirror_diag) {
@@ -6690,7 +6733,18 @@ void NativeRenderer::MakePendingMirrors() {
         bool source_callback=false;
         // Source views and destination must both be ready. Neither mutex may
         // make the recorder wait; a miss preserves the imported-buffer path.
-        const bool ready = direct->TryForEachPart(begin, end - begin, [&] {
+        // PERF-SGT-265: nothing to copy from here; the new mirror starts with every page dirty
+        // and RefreshMirror fills it before its first use.
+        if (copy_source) {
+            buffer = device->CreateBuffer({.size = end - begin,
+                .usage = Native::Rhi::BufferUsageStorage | Native::Rhi::BufferUsageVertex |
+                         Native::Rhi::BufferUsageIndex | Native::Rhi::BufferUsageTransferSrc |
+                         Native::Rhi::BufferUsageTransferDst,
+                .memory = Native::Rhi::MemoryKind::DeviceLocal,
+                .name = "native mirror"});
+            if (!buffer) continue;
+        }
+        const bool ready = copy_source || direct->TryForEachPart(begin, end - begin, [&] {
             source_callback=true;
             buffer = mirror_preparation->TryAcquire(
                 {begin, end, unmap_generation.load()},&observation);
@@ -6766,11 +6820,16 @@ void NativeRenderer::MakePendingMirrors() {
         NATIVE_DIAGNOSTIC(stats.mirror_retaken_bytes += taken);
         NATIVE_DIAGNOSTIC(stats.mirror_largest = std::max<u64>(stats.mirror_largest, end - begin));
         promotion_trace.Next(6);
+        std::vector<VAddr> unfilled; // PERF-SGT-265
+        if (copy_source) {
+            unfilled.reserve((end - begin) / 4096);
+            for (VAddr page = begin; page < end; page += 4096) unfilled.push_back(page);
+        }
         NoteOwnedMapChange(); // PERF-GT7-133
         mirrors.emplace(begin, Mirror{.begin = begin,
                                       .end = end,
                                       .buffer = std::move(buffer),
-                                      .dirty_pages = {},
+                                      .dirty_pages = std::move(unfilled),
                                       .used_frame = frame});
         RebuildMirrorIndex(); // PERF-SGT-046
         copied = true;
@@ -6799,7 +6858,7 @@ void NativeRenderer::DropMirrors(VAddr address, u64 size, u32 diagnostic_reason)
 static const std::vector<std::pair<VAddr, VAddr>>& NativeInplaceRanges() {
     static const auto ranges = [] {
         std::vector<std::pair<VAddr, VAddr>> result;
-        const char* configured = std::getenv("SHADGT_NATIVE_INPLACE_RANGES");
+        const char* configured = Common::NativeInplaceRangesSetting(); // FIX-SGT-261
         const char* extra = std::getenv("SHADGT_NATIVE_INPLACE_EXTRA");
         // FIX-GT7-034 (port): the listed ranges whose GPU writes go back under a region include
         // FIX-GT7-029's per-frame tail, as InplaceRanges() does (shadgt7 used one list for both).
@@ -6894,19 +6953,26 @@ bool NativeRenderer::PrepareRegionWritebackRange(WritebackPlan& plan,
                             plan.forget_pages.emplace_back(region.begin, page);
                         plan.skipped_listed |= listed;
                     };
-                    if (Native::RegionWritebackNeedsFallback(to - from, direct != nullptr, shader,
-                        writeback_pipeline != nullptr, device->Caps().max_push_bindings >= 3,
-                        page >= region.begin && page + 4096 <= region.end)) {
+                    const bool by_cpu = CpuWriteback(); // FIX-SGT-266
+                    if (by_cpu ? shader && !(page >= region.begin && page + 4096 <= region.end)
+                               : Native::RegionWritebackNeedsFallback(
+                                     to - from, direct != nullptr, shader,
+                                     writeback_pipeline != nullptr,
+                                     device->Caps().max_push_bindings >= 3,
+                                     page >= region.begin && page + 4096 <= region.end)) {
                         forget();
                         continue;
                     }
                     const VAddr part_begin = shader ? page : std::max(page, from);
                     const VAddr part_end = shader ? page + 4096 : std::min(page + 4096, to);
                     const u64 part_size = part_end - part_begin;
-                    if (!direct->EnsureImported(part_begin, part_size)) { forget(); continue; }
-                    auto parts = direct->PlanLeasedParts(part_begin, part_size,
+                    std::optional<std::vector<VideoCore::DirectMemory::LeasedPart>> parts;
+                    if (!by_cpu) {
+                        if (!direct->EnsureImported(part_begin, part_size)) { forget(); continue; }
+                        parts = direct->PlanLeasedParts(part_begin, part_size,
                                                         shader ? alignment : 4, shader ? 16 : 4);
-                    if (!parts) { forget(); continue; }
+                        if (!parts) { forget(); continue; }
+                    }
                     if (shader && before_index == plan.before.size()) {
                         const VAddr snapshot_begin = Common::AlignDown(from, 4096);
                         if (to > UINT64_MAX - 4095) { forget(); continue; }
@@ -6922,6 +6988,13 @@ bool NativeRenderer::PrepareRegionWritebackRange(WritebackPlan& plan,
                         if (!copy) { forget(); continue; }
                         plan.before.push_back({.address = address, .begin = snapshot_begin,
                             .end = snapshot_end, .size = size, .copy = std::move(copy)});
+                    }
+                    if (by_cpu) {
+                        // FIX-SGT-266: no imported buffer; guest_offset holds the guest address.
+                        plan.parts.push_back({region.begin, page, part_begin - region.begin,
+                            shader ? part_begin - plan.before[before_index].begin : 0, part_begin,
+                            part_size, region.buffer.get(), nullptr, nullptr, before_index});
+                        continue;
                     }
                     const auto first_part = plan.parts.size();
                     bool complete = true;
@@ -7060,12 +7133,18 @@ void NativeRenderer::RecordRegionWriteback(const std::shared_ptr<WritebackPlan>&
         const char* env = std::getenv("SHADGT_COMBINE_WRITEBACK_PAGES"); // PERF-SGT-226
         return !(env && env[0] == '0' && env[1] == '\0');
     }();
+    RecordCpuWriteback(plan); // FIX-SGT-266: the parts without an imported buffer
     for (size_t i = 0; i < plan.parts.size();) {
         auto& part = plan.parts[i];
+        if (!part.guest) {
+            ++i;
+            continue;
+        }
         u64 bytes = part.size;
         size_t end = i + 1;
         if (combine_pages && plan.shader) {
-            while (end < plan.parts.size() && Native::ExtendShaderWriteback(part, bytes, plan.parts[end])) {
+            while (end < plan.parts.size() && plan.parts[end].guest &&
+                   Native::ExtendShaderWriteback(part, bytes, plan.parts[end])) {
                 bytes += plan.parts[end++].size;
             }
         }
@@ -7103,6 +7182,153 @@ void NativeRenderer::RecordRegionWriteback(const std::shared_ptr<WritebackPlan>&
         if (s.pooled_snapshots.size() == s.pooled_snapshots.capacity()) break;
         s.pooled_snapshots.push_back(std::move(before.copy));
     }
+}
+
+// FIX-SGT-266 (SHADGT_CPU_WRITEBACK=0 off): with host imports refused (Wine/Proton, FIX-SGT-254) the
+// GPU cannot write a region's results back to guest memory, so they were dropped and GT7 raced on a
+// black track. The results are copied to readback memory instead, and the CPU writes them to guest
+// memory once the GPU is done, queued ahead of any fence deferred after the work.
+bool NativeRenderer::CpuWriteback() const {
+    static const bool enabled = [] {
+        const char* env = std::getenv("SHADGT_CPU_WRITEBACK");
+        return !(env && env[0] == '0');
+    }();
+    const auto* direct = r.buffer_cache.GetDirectMemory();
+    return enabled && direct && direct->ImportsRefused();
+}
+
+void NativeRenderer::RecordCpuWriteback(WritebackPlan& plan) {
+    u64 total = 0;
+    for (const auto& part : plan.parts) {
+        if (!part.guest) total += part.size * (plan.shader ? 2 : 1);
+    }
+    if (!total) return;
+    CpuWritebackBatch batch;
+    const u64 class_size = std::max<u64>(std::bit_ceil(total), 64_KB);
+    {
+        std::scoped_lock lock{cpu_writeback_mutex};
+        const auto found = std::ranges::find_if(free_readbacks, [&](const auto& buffer) {
+            return buffer->Size() == class_size;
+        });
+        if (found != free_readbacks.end()) {
+            batch.buffer = std::move(*found);
+            free_readbacks.erase(found);
+        }
+    }
+    if (!batch.buffer) {
+        batch.buffer = device->CreateBuffer({.size = class_size,
+            .usage = Native::Rhi::BufferUsageStorage | Native::Rhi::BufferUsageTransferDst,
+            .memory = Native::Rhi::MemoryKind::Readback, .name = "native cpu write-back"});
+    }
+    if (!batch.buffer || !batch.buffer->Mapped()) {
+        static std::atomic<u32> failed{};
+        if (Sample(failed)) LOG_WARNING(Render_Vulkan, "FIX-SGT-266: no readback buffer");
+        return;
+    }
+    Stream& s = Begin();
+    const vk::Buffer staging{Handle<VkBuffer_T>(batch.buffer->NativeHandle())};
+    auto& gate = Common::GuestMappingWritebackGate();
+    u64 offset = 0;
+    for (const auto& part : plan.parts) {
+        if (part.guest) continue;
+        const VAddr address = part.guest_offset;
+        SnapshotLease::MarkUnsafe(part.page, 4096, 16);
+        NoteGpuWrite(frame, part.page, 4096); // PERF-SGT-247
+        if (plan.shader) { // the bytes before the work, then after it
+            auto* before = plan.before[part.before_index].recorded_copy;
+            s.cmd.copyBuffer(vk::Buffer{Handle<VkBuffer_T>(before->NativeHandle())}, staging,
+                             vk::BufferCopy{part.before_offset, offset, part.size});
+        }
+        const u64 after = offset + (plan.shader ? part.size : 0);
+        s.cmd.copyBuffer(vk::Buffer{Handle<VkBuffer_T>(part.region_buffer->NativeHandle())},
+                         staging, vk::BufferCopy{part.region_offset, after, part.size});
+        batch.items.push_back({address, offset, part.size, plan.shader,
+                               gate.Capture(address, part.size)});
+        offset = after + part.size;
+    }
+    const vk::MemoryBarrier2 to_host{
+        .srcStageMask = vk::PipelineStageFlagBits2::eCopy,
+        .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+        .dstStageMask = vk::PipelineStageFlagBits2::eHost,
+        .dstAccessMask = vk::AccessFlagBits2::eHostRead};
+    s.cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &to_host});
+    s.buffers_written = true;
+    ++s.commands;
+    std::scoped_lock lock{cpu_writeback_mutex};
+    cpu_writebacks.push_back(std::move(batch));
+}
+
+void NativeRenderer::QueueCpuWritebacks(u64 tick) {
+    std::vector<CpuWritebackBatch> batches;
+    {
+        std::scoped_lock lock{cpu_writeback_mutex};
+        if (cpu_writebacks.empty()) return;
+        batches.swap(cpu_writebacks);
+    }
+    r.scheduler.DeferPriorityOperationAt(tick, [this, batches = std::move(batches)]() mutable {
+        for (auto& batch : batches) CompleteCpuWriteback(batch);
+    });
+}
+
+// Runs on the scheduler's completion thread once the GPU has executed the copies.
+void NativeRenderer::CompleteCpuWriteback(CpuWritebackBatch& batch) {
+    batch.buffer->Invalidate();
+    const u8* const data = batch.buffer->Mapped();
+    auto& gate = Common::GuestMappingWritebackGate();
+    for (const auto& item : batch.items) {
+        const auto write = [&](u64 at, u64 bytes) {
+            const VAddr to = item.address + at;
+            const u8* const from = data + item.offset + (item.shader ? item.size : 0) + at;
+            Core::RytyMemory::PrepareCachedAlias(to, bytes); // before the gate (PERF-GTS-359)
+            bool written = true;
+            // Skipped when the game has unmapped the memory meanwhile.
+            gate.Complete(item.token, [&] {
+                written = r.memory->TryWriteBacking(reinterpret_cast<void*>(to), from, bytes);
+                if (!written) return;
+                // A page the CPU wrote and the region has not taken in yet: the GPU's bytes
+                // are not the CPU's, so they must not look changed against its snapshot.
+                std::scoped_lock lock{region_dirty_mutex};
+                const VAddr page = Common::AlignDown(to, 4096);
+                if (const auto it = page_snapshots.find(page); it != page_snapshots.end()) {
+                    std::memcpy(it->second->data() + (to - page), from,
+                                std::min<u64>(bytes, page + 4096 - to));
+                }
+            });
+            if (!written) {
+                static std::atomic<u32> failed{};
+                if (Sample(failed)) {
+                    LOG_WARNING(Render_Vulkan, "FIX-SGT-266: could not write {:#x}+{:#x}", to,
+                                bytes);
+                }
+            }
+        };
+        if (!item.shader) { // a fill or a copy: every byte is the GPU's
+            write(0, item.size);
+            continue;
+        }
+        // A shader: only the 16-byte pieces it changed, so the CPU's other bytes stay.
+        const u8* const before = data + item.offset;
+        const u8* const after = before + item.size;
+        u64 run = 0;
+        bool in_run = false;
+        for (u64 at = 0; at <= item.size; at += 16) {
+            const bool changed =
+                at < item.size && std::memcmp(before + at, after + at, 16) != 0;
+            if (changed && !in_run) {
+                run = at;
+                in_run = true;
+            } else if (!changed && in_run) {
+                write(run, at - run);
+                in_run = false;
+            }
+        }
+    }
+    static std::atomic<u32> logged{};
+    if (logged.fetch_add(1, std::memory_order_relaxed) == 0) {
+        LOG_WARNING(Render_Vulkan, "FIX-SGT-266: GPU results are written back by the CPU");
+    }
+    std::scoped_lock lock{cpu_writeback_mutex};
+    if (free_readbacks.size() < 64) free_readbacks.push_back(std::move(batch.buffer));
 }
 
 void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
@@ -8718,7 +8944,7 @@ static const std::vector<std::pair<VAddr, VAddr>>& InplaceRanges() {
         // (NAT-114): every CPU write then faults, ~100,000 protection calls in 2 s, and the frame
         // rate drops for the rest of the session. With a list (GT7's launcher), the tail stays in
         // guest memory too; SHADGT_NATIVE_INPLACE_EXTRA, in the same form, replaces it (empty: none).
-        const char* const ranges = std::getenv("SHADGT_NATIVE_INPLACE_RANGES");
+        const char* const ranges = Common::NativeInplaceRangesSetting(); // FIX-SGT-261
         const char* extra = std::getenv("SHADGT_NATIVE_INPLACE_EXTRA");
         if (!extra && ranges) {
             extra = "208000000+800000";
@@ -25704,6 +25930,7 @@ void NativeRenderer::Splice(std::source_location where) {
                            late_bound_prepared.end());
     late_bound_prepared.clear();
     const u64 tick = r.scheduler.CurrentTick();
+    QueueCpuWritebacks(tick); // FIX-SGT-266: those not already queued ahead of a fence
     GpuTimeCollect(); // DIAG-GT7-001: lists the GPU finished
     SpliceHudStream(tick); // GT7-UW
     if (!s.remembered_fill_receipts.empty()) {
